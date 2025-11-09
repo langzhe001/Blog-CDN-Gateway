@@ -1,14 +1,31 @@
-let urls = [
-	'https://blog.cmliussss.com#Tencent CDN',
-	'https://ali.blog.cmliussss.com#Alibaba CDN',
-	'https://fastly.blog.cmliussss.com#Fastly CDN',
-	'https://vercel.blog.cmliussss.com#Vercel CDN',
-	'https://netlify.blog.cmliussss.com#Netlify CDN',
-	'https://blog.cmliussss.hidns.co#Cloudflare CDN'
-];
-
 export default {
 	async fetch(request, env) {
+        
+        
+       // 提取二级域名，例如 xxx.example.com → xxx
+       const parts = url.hostname.split('.');
+       let subdomain = null;
+       if (parts.length > 2) {
+          subdomain = parts.slice(0, parts.length - 2).join('.');
+       }
+       // 如果存在二级域名，则从 KV 查询并生成 urls 数组
+       if (subdomain) {
+          try {
+             const value = await env.ALLOWED_SUBS.get(subdomain);
+             if (value) {
+                const cdnList = JSON.parse(value);
+                if (Array.isArray(cdnList) && cdnList.length > 0) {
+                   urls = cdnList.map(cdn => 
+                     `https://${subdomain}.${cdn}.${parts.slice(-2).join('.')}#${cdn} CDN`
+                   );
+                }
+             }
+          } catch (err) {
+             console.error("⚠️ KV 查询错误：", err);
+          }
+       }
+        
+        
 		const url = new URL(request.url);
 		const path = url.pathname;
 		const params = url.search;
