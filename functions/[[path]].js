@@ -36,22 +36,141 @@ export default {
 	}
 };
 
+// HTML 文本转义：用于 siteId / siteName / title 等用户可控字段，防止通过 SITES 配置注入 HTML/JS。
+// BEIAN 字段本身是受信 HTML（备案号链接），不转义。
+function escapeHtml(value) {
+	return String(value == null ? '' : value)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+// 规范化 Host：去除端口、转小写。Cloudflare Workers 的 host header 可能含 :443 / :80。
+function normalizeHost(host) {
+	if (!host) return '';
+	const lower = String(host).toLowerCase();
+	const idx = lower.lastIndexOf(':');
+	// 仅当冒号后是数字端口时才剥离，避免 IPv6 误伤（IPv6 在 host header 里会被 [] 包裹）
+	if (idx > 0 && /^\d+$/.test(lower.slice(idx + 1))) {
+		return lower.slice(0, idx);
+	}
+	return lower;
+}
+
+// favicon fetch 兜底：3s 超时 + 非 200 时返回 204 No Content，避免上游故障透传给客户端。
+async function fetchFavicon(iconUrl) {
+	try {
+		const controller = new AbortController();
+		const timeoutId = setTimeout(() => controller.abort(), 3000);
+		const res = await fetch(iconUrl, {
+			signal: controller.signal,
+			redirect: 'follow'
+		});
+		clearTimeout(timeoutId);
+		if (res.ok) {
+			return new Response(res.body, {
+				status: res.status,
+				headers: {
+					'content-type': res.headers.get('content-type') || 'image/x-icon',
+					'cache-control': 'public, max-age=86400'
+				}
+			});
+		}
+	} catch (e) {
+		// 超时或网络错误，落到下方空响应
+	}
+	return new Response(null, { status: 204, headers: { 'cache-control': 'public, max-age=300' } });
+}
+
+// 构建安全响应头：nosniff、Referrer-Policy、基础 CSP、可选 Cache-Control。
+// CSP 允许内联样式与脚本（页面是服务端渲染的单文件），允许同源 favicon 与配置的图片/字体源。
+function buildHeaders(extra = {}) {
+	const headers = {
+		'content-type': 'text/html;charset=UTF-8',
+		'x-content-type-options': 'nosniff',
+		'referrer-policy': 'strict-origin-when-cross-origin',
+		'x-frame-options': 'SAMEORIGIN',
+		// 允许内联样式/脚本（页面是 SSR 单文件）、允许同源资源与 https 图片/字体源
+		'content-security-policy': "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'unsafe-inline'; img-src https: data:; connect-src https:; base-uri 'self'; frame-ancestors 'self'",
+		...extra
+	};
+	return headers;
+}
+
 async function handleRequest(request, env = {}) {
-	const config = resolveConfig(env);
 	const url = new URL(request.url);
 	const path = url.pathname;
 	const params = url.search;
 
+	// 多站点路由：解析 SITES / SITES_HOST_MAP / SITES_PATH_MAP / SITES_DEFAULT。
+	// 未配置 SITES 时 sitesConfig.sites 为空对象，resolveSite 返回 null，流程退化为单站点模式（完全向后兼容）。
+	// 解析结果按 env 对象引用缓存，避免同一请求/同一部署实例重复 JSON.parse。
+	const sitesConfig = loadSitesConfig(env);
+	const route = resolveSite(request, sitesConfig);
+
+	if (route) {
+		const siteConfig = resolveSiteConfig(route.siteId, env, sitesConfig);
+		// 命中路径前缀路由时，需要剥离前缀后再拼到 CDN 跳转 URL，避免 /site-a/posts/hello 被原样转发导致 404。
+		const localPath = route.prefix ? stripPrefix(path, route.prefix) : path;
+		const lowerPath = localPath.toLowerCase();
+
+		if (lowerPath === '/ads.txt') {
+			return new Response(siteConfig.ADS, {
+				headers: {
+					'content-type': 'text/plain;charset=UTF-8',
+					'cache-control': 'public, max-age=3600',
+					'x-content-type-options': 'nosniff'
+				}
+			});
+		}
+
+		if (lowerPath === '/favicon.ico') {
+			return fetchFavicon(siteConfig.ICO);
+		}
+
+		const urls = toList(siteConfig.URLS);
+		const images = toList(siteConfig.IMG);
+		const img = images.length > 0
+			? images[Math.floor(Math.random() * images.length)]
+			: '';
+
+		const html = generateHtml(
+			urls,
+			img,
+			siteConfig.ICO,
+			siteConfig.PNG,
+			siteConfig.BEIAN,
+			siteConfig.TITLE,
+			siteConfig.NAME,
+			siteConfig.JUMP_DELAY,
+			localPath,
+			params,
+			route.siteId,
+			request
+		);
+
+		return new Response(html, {
+			headers: buildHeaders({ 'cache-control': 'no-store' })
+		});
+	}
+
+	// 单站点模式（原逻辑，向后兼容）。
+	const config = resolveConfig(env);
+
 	if (path.toLowerCase() === '/ads.txt') {
 		return new Response(config.ADS, {
 			headers: {
-				'content-type': 'text/plain;charset=UTF-8'
+				'content-type': 'text/plain;charset=UTF-8',
+				'cache-control': 'public, max-age=3600',
+				'x-content-type-options': 'nosniff'
 			}
 		});
 	}
 
 	if (path.toLowerCase() === '/favicon.ico') {
-		return fetch(config.ICO);
+		return fetchFavicon(config.ICO);
 	}
 
 	const urls = toList(config.URLS);
@@ -70,16 +189,166 @@ async function handleRequest(request, env = {}) {
 		config.NAME,
 		config.JUMP_DELAY,
 		path,
-		params
+		params,
+		'',
+		request
 	);
 
 	return new Response(html, {
-		headers: { 'content-type': 'text/html;charset=UTF-8' }
+		headers: buildHeaders({ 'cache-control': 'no-store' })
 	});
 }
 
+// 解析多站点配置：SITES（站点表）、SITES_HOST_MAP（Host→站点，支持 *.example.com 通配）、
+// SITES_PATH_MAP（路径前缀→站点）、SITES_DEFAULT（兜底站点，缺省取 SITES 第一个键）。
+// 任一 JSON 解析失败均静默回落为空，最终由 resolveSite 退化为单站点模式。
+// 解析结果按 env 对象引用缓存（WeakMap），避免同一部署实例的每个请求都重复 JSON.parse 4 个变量。
+const SITES_CONFIG_CACHE = new WeakMap();
+
+function loadSitesConfig(env = {}) {
+	if (!env || typeof env !== 'object') {
+		return { sites: {}, hostMap: {}, pathMap: {}, defaultSite: '' };
+	}
+	const cached = SITES_CONFIG_CACHE.get(env);
+	if (cached) return cached;
+
+	const result = {
+		sites: parseJsonObject(env, 'SITES'),
+		hostMap: parseJsonObject(env, 'SITES_HOST_MAP'),
+		pathMap: parseJsonObject(env, 'SITES_PATH_MAP'),
+		defaultSite: String(getConfigValue(env, 'SITES_DEFAULT', '') || '').trim()
+	};
+	SITES_CONFIG_CACHE.set(env, result);
+	return result;
+}
+
+function parseJsonObject(env, key) {
+	const raw = getConfigValue(env, key, null);
+	if (!raw) return {};
+	try {
+		const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+		if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+			return parsed;
+		}
+	} catch (e) {
+		// 静默忽略非法 JSON，由调用方回落到单站点模式。
+	}
+	return {};
+}
+
+// 按优先级匹配站点 id：路径前缀（最长匹配）> Host 精确 > Host 通配 > 默认站点。
+// 未配置 SITES 时返回 null，触发单站点兼容分支。
+function resolveSite(request, sitesConfig) {
+	const { sites, hostMap, pathMap, defaultSite } = sitesConfig;
+	if (Object.keys(sites).length === 0) return null;
+
+	const url = new URL(request.url);
+	const path = url.pathname;
+
+	// 1. 路径前缀（最长匹配优先）
+	const matchedPrefix = Object.keys(pathMap)
+		.filter(prefix => path === prefix || path.startsWith(prefix + '/'))
+		.sort((a, b) => b.length - a.length)[0];
+	if (matchedPrefix) {
+		const siteId = pathMap[matchedPrefix];
+		if (siteIsValid(siteId, sites, defaultSite)) {
+			return { siteId, prefix: matchedPrefix };
+		}
+	}
+
+	// 2. Host（精确 → 通配），用 normalizeHost 去端口
+	const host = normalizeHost(request.headers.get('host') || url.host || '');
+	if (host) {
+		if (hostMap[host] && siteIsValid(hostMap[host], sites, defaultSite)) {
+			return { siteId: hostMap[host], prefix: '' };
+		}
+		const parts = host.split('.');
+		for (let i = 1; i < parts.length; i++) {
+			const wildcard = '*.' + parts.slice(i).join('.');
+			if (hostMap[wildcard] && siteIsValid(hostMap[wildcard], sites, defaultSite)) {
+				return { siteId: hostMap[wildcard], prefix: '' };
+			}
+		}
+	}
+
+	// 3. 默认站点（强制开启：未配置 SITES_DEFAULT 时取 SITES 第一个键）。
+	// 若 SITES_DEFAULT 指向不存在的 key，回退到 SITES 首键，避免配置错误导致整站不可用。
+	const explicitDefault = defaultSite && sites[defaultSite] ? defaultSite : '';
+	const fallbackSiteId = explicitDefault || Object.keys(sites)[0] || '';
+	if (fallbackSiteId && sites[fallbackSiteId]) {
+		return { siteId: fallbackSiteId, prefix: '' };
+	}
+
+	// 4. 连默认站点都没有，退化为单站点模式
+	return null;
+}
+
+function siteIsValid(siteId, sites, defaultSite) {
+	return Boolean(sites[siteId] || siteId === defaultSite);
+}
+
+// 剥离路径前缀：/site-a/posts/hello + /site-a → /posts/hello；/site-a + /site-a → /。
+function stripPrefix(path, prefix) {
+	if (path === prefix) return '/';
+	if (path.startsWith(prefix + '/')) {
+		const rest = path.slice(prefix.length);
+		return rest === '' ? '/' : rest;
+	}
+	return path;
+}
+
+// 站点级配置：逐字段回落 站点级 > 全局 env > DEFAULT_CONFIG。
+function resolveSiteConfig(siteId, env = {}, sitesConfig) {
+	const siteOverride = sitesConfig.sites[siteId] || {};
+	const globalConfig = resolveConfig(env);
+
+	return {
+		URLS: getSiteValue(siteOverride, env, ['URLS', 'URL'], globalConfig.URLS),
+		ADS: getSiteValue(siteOverride, env, 'ADS', globalConfig.ADS),
+		ICO: getSiteValue(siteOverride, env, 'ICO', globalConfig.ICO),
+		PNG: getSiteValue(siteOverride, env, 'PNG', globalConfig.PNG),
+		IMG: getSiteValue(siteOverride, env, 'IMG', globalConfig.IMG),
+		BEIAN: getSiteValue(siteOverride, env, 'BEIAN', globalConfig.BEIAN),
+		TITLE: getSiteValue(siteOverride, env, 'TITLE', globalConfig.TITLE),
+		NAME: getSiteValue(siteOverride, env, 'NAME', globalConfig.NAME),
+		JUMP_DELAY: resolveJumpDelay(siteOverride, env, globalConfig.JUMP_DELAY)
+	};
+}
+
+function getSiteValue(siteOverride, env, keys, fallback) {
+	const names = Array.isArray(keys) ? keys : [keys];
+
+	if (siteOverride && Object.prototype.hasOwnProperty.call(siteOverride, names[0]) && siteOverride[names[0]] != null) {
+		return siteOverride[names[0]];
+	}
+
+	for (const name of names) {
+		if (Object.prototype.hasOwnProperty.call(env, name) && env[name] != null) {
+			return env[name];
+		}
+	}
+
+	return fallback;
+}
+
+function resolveJumpDelay(siteOverride, env, fallback) {
+	let raw;
+	if (siteOverride && Object.prototype.hasOwnProperty.call(siteOverride, 'JUMP_DELAY') && siteOverride['JUMP_DELAY'] != null) {
+		raw = siteOverride['JUMP_DELAY'];
+	} else if (Object.prototype.hasOwnProperty.call(env, 'JUMP_DELAY') && env['JUMP_DELAY'] != null) {
+		raw = env['JUMP_DELAY'];
+	} else {
+		return fallback;
+	}
+	const val = Number(raw);
+	// 非数回落 fallback；负数或 NaN 钳到 0，避免 setTimeout 负延迟异常。
+	return Number.isFinite(val) ? Math.max(0, val) : fallback;
+}
+
 function resolveConfig(env = {}) {
-	const jumpDelay = Number(getConfigValue(env, 'JUMP_DELAY', DEFAULT_CONFIG.JUMP_DELAY));
+	const rawDelay = Number(getConfigValue(env, 'JUMP_DELAY', DEFAULT_CONFIG.JUMP_DELAY));
+	// 负数或 NaN 钳到 0，与 resolveJumpDelay 保持一致。
+	const jumpDelay = Number.isFinite(rawDelay) ? Math.max(0, rawDelay) : DEFAULT_CONFIG.JUMP_DELAY;
 
 	return {
 		URLS: getConfigValue(env, ['URLS', 'URL'], DEFAULT_CONFIG.URLS),
@@ -117,16 +386,35 @@ function toList(value) {
 	return text ? text.split(',').filter(Boolean) : [];
 }
 
-function generateHtml(urls, img, icon, avatar, beian, title, siteName, jumpDelay, path, params) {
+function generateHtml(urls, img, icon, avatar, beian, title, siteName, jumpDelay, path, params, siteId, request) {
 	const backgroundImage = img ? `url(${JSON.stringify(img)})` : 'var(--default-bg)';
 
+	// XSS 防护：所有用户可控字段（siteName / title / siteId / img / icon / avatar）转义后再插值。
+	// BEIAN 保留为受信 HTML（备案号链接），不转义；其值来自部署方配置而非终端用户输入。
+	const safeSiteName = escapeHtml(siteName);
+	const safeTitle = escapeHtml(title);
+	const safeSiteId = escapeHtml(siteId);
+	const safeAvatar = escapeHtml(avatar);
+	const safeIcon = escapeHtml(icon);
+
+	// 多站点模式下在站点名后追加站点 id 徽标，便于排查路由；单站点模式下 siteId 为空，显示不变。
+	const eyebrowHtml = safeSiteId
+		? `${safeSiteName} <span class="site-badge">${safeSiteId}</span>`
+		: safeSiteName;
+
+	// 多客户端支持：移动端/PC 端区分。服务端按 UA 检测，把 is-mobile 标记直接打到 <html>，
+	// 避免依赖前端 JS + 媒体查询的二次重排；同时前端再补一层 matchMedia 兜底。
+	const ua = (request && request.headers.get('user-agent')) || '';
+	const isMobile = /android|iphone|ipod|windows phone|iemobile|blackberry|opera mini/i.test(ua) && !/tablet|ipad/i.test(ua);
+	const htmlClass = isMobile ? 'is-mobile' : 'is-desktop';
+
 	return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="${htmlClass}">
 <head>
 	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 	<meta name="color-scheme" content="light dark">
-	<title>${siteName} - ${title}</title>
+	<title>${safeSiteName} - ${safeTitle}</title>
 	<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet">
 	<style>
 		:root {
@@ -357,6 +645,21 @@ function generateHtml(urls, img, icon, avatar, beian, title, siteName, jumpDelay
 			letter-spacing: 0;
 			margin-bottom: 5px;
 			text-transform: uppercase;
+			display: flex;
+			align-items: center;
+			gap: 6px;
+		}
+
+		.site-badge {
+			font-size: 10px;
+			font-weight: 600;
+			letter-spacing: 0.5px;
+			padding: 2px 7px;
+			border-radius: 999px;
+			color: var(--accent-color);
+			background: rgba(37, 99, 235, 0.08);
+			border: 1px solid rgba(37, 99, 235, 0.18);
+			text-transform: none;
 		}
 
 		h1 {
@@ -620,9 +923,68 @@ function generateHtml(urls, img, icon, avatar, beian, title, siteName, jumpDelay
 			}
 
 			.url-latency {
-				width: 100%;
-			}
+			width: 100%;
+		}
 
+		}
+
+		/* 多客户端支持：服务端按 UA 已识别为移动端时（html.is-mobile），
+		   立即应用紧凑布局，避免首屏渲染 PC 版再闪动到移动版的 FOUC。
+		   桌面端窗口缩窄到 ≤640px 仍由上方 @media 兜底。 */
+		html.is-mobile body {
+			align-items: center;
+			padding: 18px 12px;
+			padding: 18px max(12px, env(safe-area-inset-left)) max(18px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-right));
+			padding-top: max(18px, env(safe-area-inset-top));
+		}
+
+		html.is-mobile body.is-short-mobile {
+			align-items: flex-start;
+		}
+
+		html.is-mobile .container {
+			width: 100%;
+			padding: 22px;
+			gap: 20px;
+			border-radius: 14px;
+		}
+
+		html.is-mobile .topbar {
+			grid-template-columns: auto minmax(0, 1fr);
+			gap: 14px;
+		}
+
+		html.is-mobile .logo-wrapper {
+			width: 68px;
+			height: 68px;
+		}
+
+		html.is-mobile h1 {
+			font-size: 26px;
+		}
+
+		html.is-mobile .summary-badge {
+			grid-column: 1 / -1;
+			justify-self: stretch;
+		}
+
+		html.is-mobile .url-item {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 12px;
+		}
+
+		html.is-mobile .url-latency {
+			width: 100%;
+		}
+
+		/* 移动端触摸优化：增大可点击区域、禁用长按选中 */
+		html.is-mobile .url-item {
+			-webkit-tap-highlight-color: transparent;
+			-webkit-touch-callout: none;
+		}
+
+		html.is-mobile .url-name {
+			font-size: 15px;
 		}
 	</style>
 </head>
@@ -631,11 +993,11 @@ function generateHtml(urls, img, icon, avatar, beian, title, siteName, jumpDelay
 		<div class="topbar">
 			<div class="logo-wrapper">
 				<div class="status-ring"></div>
-				<img class="logo" src="${avatar}" alt="Logo">
+				<img class="logo" src="${safeAvatar}" alt="Logo">
 			</div>
 			<div class="header-copy">
-				<div class="eyebrow">${siteName}</div>
-				<h1>${title}</h1>
+				<div class="eyebrow">${eyebrowHtml}</div>
+				<h1>${safeTitle}</h1>
 				<div class="subtitle">正在为您寻找最佳线路...</div>
 			</div>
 			<div class="summary-badge">
@@ -660,6 +1022,16 @@ function generateHtml(urls, img, icon, avatar, beian, title, siteName, jumpDelay
 		const container = document.querySelector('.container');
 		const logoWrapper = document.querySelector('.logo-wrapper');
 		const logo = document.querySelector('.logo');
+
+		// 多客户端兜底：服务端 UA 检测可能误判（平板、UA spoofing），
+		// 前端用 matchMedia + pointer 修正 <html> 的 is-mobile / is-desktop 类。
+		(function syncClientClass() {
+			const isMobile = window.matchMedia('(max-width: 640px)').matches
+				|| (window.matchMedia('(pointer: coarse)').matches && window.matchMedia('(max-width: 820px)').matches);
+			const html = document.documentElement;
+			html.classList.toggle('is-mobile', isMobile);
+			html.classList.toggle('is-desktop', !isMobile);
+		})();
 
 		function getRouteName(name, index) {
 			return name && name.trim() ? name.trim() : \`线路 \${index + 1}\`;
