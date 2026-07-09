@@ -1,7 +1,7 @@
 {
     "name": "blog-cdn-gateway",
-    "version": "1.0.0",
-    "description": "BlogCDN 智能访问网关",
+    "version": "2.0.0",
+    "description": "BlogCDN 智能访问网关（多站点支持 + 安全加固 + 多客户端适配）",
     "main": "functions/[[path]].js",
     "scripts": {
         "dev": "wrangler pages dev .",
