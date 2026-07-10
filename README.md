@@ -152,7 +152,39 @@ npm run dev
 
 workflow 会执行 `node --check functions/[[path]].js` 做语法检查，通过后才部署。本项目是零构建产物（直接部署 `functions/` 与根目录静态资源），因此无需 `npm run build`。
 
-### 方式二：本地命令行部署
+### 方式二：构建 pages.zip 手动网页部署（无需 Cloudflare Token）
+
+如果不方便配置 GitHub Secrets / Cloudflare API Token，可以用这个方式：CI 帮你打包好 `pages.zip`，下载后在 Cloudflare 网页上传部署。
+
+仓库内置 `.github/workflows/build-zip.yml`，触发后会：
+
+1. 语法检查 `functions/[[path]].js`
+2. 用 `rsync` 把部署所需文件（排除 `.github` / `.git` / `node_modules`）复制到 `dist/`
+3. 打包成 `pages.zip`，并计算 SHA-256
+4. 上传为 GitHub Actions Artifact，保留 30 天
+
+#### 触发方式
+
+- **自动**：推送到 `main`（改了 `functions/` / `wrangler.toml` / `package.json` 等才会触发，避免无关改动反复构建）
+- **手动**：Actions → Build Pages Zip → Run workflow → 可填一个 tag（如 `v2.0.1`），会附加到 artifact 名字上便于区分版本
+
+#### 手动部署步骤
+
+1. 在 GitHub Actions 运行页右侧 **Artifacts** 区下载 `pages-zip-xxxx`，解压得到 `pages.zip`。
+2. 登录 https://dash.cloudflare.com → Workers & Pages → Create application → Pages → **Upload assets**。
+3. Project name 填 `blog-cdn-gateway`（首次创建项目；后续部署选已有项目即可）。
+4. 上传 `pages.zip`（或拖拽整个解压目录到上传区）→ **Deploy**。
+5. 部署成功后，在项目 Settings → Functions → 检查 Functions 路由是否生效（应能识别 `functions/[[path]].js`）。
+
+#### 环境变量说明
+
+> "此项目的环境变量通过 wrangler.toml 管理。仅机密（加密变量）可以通过仪表板管理。"
+
+- **非机密环境变量**（如 `NAME` / `TITLE` / `URLS` / `JUMP_DELAY` 等）建议写入仓库的 [wrangler.toml](./wrangler.toml) `[vars]` 段，随仓库版本管理。
+- **机密**（如 CDN 地址中含敏感 token 的线路）请在 Cloudflare Pages 控制台 → Settings → Environment variables → **Encrypt** 配置，不要写进 wrangler.toml。
+- 多站点配置 `SITES` 是 JSON 字符串，建议按环境拆分：非机密站点信息写 wrangler.toml，含敏感信息的站点用控制台 secret。
+
+### 方式三：本地命令行部署
 
 ```bash
 npm run deploy
@@ -160,7 +192,7 @@ npm run deploy
 
 需要在本地配置 `CLOUDFLARE_API_TOKEN` 环境变量，或在执行 `npx wrangler login` 后部署。
 
-### 方式三：EdgeOne Pages
+### 方式四：EdgeOne Pages
 
 使用仓库内的 `edgeone.json`，函数目录为 `functions`，入口同样是 `functions/[[path]].js`。
 

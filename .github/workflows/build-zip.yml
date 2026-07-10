@@ -1,0 +1,98 @@
+name: Build Pages Zip
+
+# 触发：手动 / 推送 main / PR 构建（PR 仅构建，不出 release）
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '附加到 artifact 名称的标签（可选，如 v2.0.1）'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'functions/**'
+      - 'wrangler.toml'
+      - 'package.json'
+      - 'edgeone.json'
+      - '.github/workflows/build-zip.yml'
+  pull_request:
+
+# 同一分支新构建取消旧构建
+concurrency:
+  group: pages-zip-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build pages.zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax check (语法检查)
+        run: node --check functions/[[path]].js
+
+      - name: Prepare deploy directory
+        run: |
+          mkdir -p dist
+          # 复制部署所需文件，排除 CI / git / node_modules / 临时产物
+          rsync -av \
+            --exclude='.github' \
+            --exclude='.git' \
+            --exclude='.gitignore' \
+            --exclude='node_modules' \
+            --exclude='dist' \
+            --exclude='*.zip' \
+            --exclude='.DS_Store' \
+            ./ dist/
+
+      - name: Create pages.zip
+        id: zip
+        run: |
+          cd dist
+          zip -r ../pages.zip .
+          cd ..
+          echo "=== pages.zip 内容 ==="
+          unzip -l pages.zip
+          echo "=== 文件大小 ==="
+          ls -lh pages.zip
+          # 计算 sha256 便于校验
+          sha256sum pages.zip | tee pages.zip.sha256
+          echo "sha256=$(cut -d' ' -f1 pages.zip.sha256)" >> $GITHUB_OUTPUT
+
+      - name: Upload pages.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-zip-${{ inputs.tag || github.run_id }}
+          path: |
+            pages.zip
+            pages.zip.sha256
+          retention-days: 30
+          compression-level: 0   # 已是 zip，不再二次压缩
+
+      - name: Build summary
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -n "$TAG" ]; then
+            TITLE="pages.zip ($TAG)"
+          else
+            TITLE="pages.zip (run ${{ github.run_id }})"
+          fi
+          echo "## ✅ ${TITLE} 构建完成" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "在右侧 Artifacts 区下载 \`pages-zip-${TAG:-${{ github.run_id }}}\`，解压后到 Cloudflare Pages 网页手动上传部署。" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**SHA-256**: \`${{ steps.zip.outputs.sha256 }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 文件清单" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          unzip -l pages.zip >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
