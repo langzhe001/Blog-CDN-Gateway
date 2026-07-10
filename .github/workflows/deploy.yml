@@ -64,7 +64,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           # 部署 Pages 项目，项目名由 secret 控制，默认 blog-cdn-gateway
-          command: pages deploy . --project-name=${{ secrets.CLOUDFLARE_PAGES_PROJECT || 'blog-cdn-gateway' }} --branch=${{ inputs.production == 'false' && 'preview' || 'main' }}
+          command: pages deploy . --project-name=${{ secrets.CLOUDFLARE_PAGES_PROJECT || 'blog-cdn-gateway' }} --branch=${{ inputs.production == 'false' && 'preview' || 'main' }} --commit-dirty=true
 
       - name: Output deployment URL
         run: |
