@@ -118,13 +118,51 @@ npm run dev
 
 ## 部署
 
-Cloudflare Pages / Workers 可使用：
+### 方式一：GitHub Actions 自动部署（推荐）
+
+仓库内置 `.github/workflows/deploy.yml`，推送 `main` 分支即自动部署到 Cloudflare Pages，也支持手动触发与预览部署。
+
+#### 前置准备
+
+1. 在 Cloudflare 创建一个 Pages 项目，记录项目名（例如 `blog-cdn-gateway`）。
+2. 在 Cloudflare 控制台 → My Profile → API Tokens → Create Token，选择 **Edit Cloudflare Workers** 模板（或自定义勾选 `Cloudflare Pages: Edit` 权限），生成 Token。
+3. 记录你的 **Account ID**（Cloudflare 控制台右侧栏）。
+
+#### 配置 GitHub Secrets
+
+在 GitHub 仓库 → Settings → Secrets and variables → Actions → New repository secret，添加以下三个：
+
+| Secret 名 | 必填 | 说明 |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | 是 | 上一步生成的 API Token。 |
+| `CLOUDFLARE_ACCOUNT_ID` | 是 | Cloudflare Account ID。 |
+| `CLOUDFLARE_PAGES_PROJECT` | 否 | Pages 项目名。不配置时默认 `blog-cdn-gateway`。 |
+
+#### 触发方式
+
+- **自动部署**：推送到 `main` 分支即触发生产部署。
+- **手动部署**：仓库 Actions → Deploy to Cloudflare Pages → Run workflow → 可选 `production=true` 部署到生产、`production=false` 部署到 preview 分支。
+- **并发控制**：同一分支的新一次部署会自动取消上一次未完成的部署，避免冲突。
+
+#### 多站点环境变量
+
+`SITES` / `SITES_HOST_MAP` / `SITES_PATH_MAP` / `SITES_DEFAULT` 等**业务环境变量**请在 Cloudflare Pages 控制台 → 项目 → Settings → Environment variables 中配置（生产 / 预览环境分别配置），不要放到 GitHub Secrets 里（GitHub Actions 不需要知道这些业务配置）。
+
+#### 构建过程
+
+workflow 会执行 `node --check functions/[[path]].js` 做语法检查，通过后才部署。本项目是零构建产物（直接部署 `functions/` 与根目录静态资源），因此无需 `npm run build`。
+
+### 方式二：本地命令行部署
 
 ```bash
 npm run deploy
 ```
 
-EdgeOne Pages 使用仓库内的 `edgeone.json`，函数目录为 `functions`，入口同样是 `functions/[[path]].js`。
+需要在本地配置 `CLOUDFLARE_API_TOKEN` 环境变量，或在执行 `npx wrangler login` 后部署。
+
+### 方式三：EdgeOne Pages
+
+使用仓库内的 `edgeone.json`，函数目录为 `functions`，入口同样是 `functions/[[path]].js`。
 
 ## 默认配置
 
